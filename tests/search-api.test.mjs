@@ -13,14 +13,17 @@ function load(path, overrides = {}) {
 }
 const helpers = load('lib/search-details.ts');
 const brasil = load('lib/brasil.ts');
+const produtividade = load('lib/produtividade-anuncios.ts');
+const produtividadeDb = load('lib/produtividade-anuncios-db.ts');
 const response = {json: (body,options) => ({body,status:options?.status || 200,headers:options?.headers})};
 const user = {id:1,nome:'Operador teste',perfil:'ADMINISTRADOR'};
 const a = {id:123,sku:'304577',numero:1,etapa:'PREÇOS',canal:'MERCADO LIVRE — ABX',status:'EM ANDAMENTO',atualizado_em:'2026-12-20T10:00:00',preco_classico:49.9,preco:49.9,preco_premium:59.9,tipo_origem:'NOVO',codigo_pai:false};
-function mockRoute(path, row=a, {logged=true,failAudit=false,locked}={}) {
+function mockRoute(path, row=a, {logged=true,failAudit=false,locked,titulos=[]}={}) {
   const calls=[];
   const c={async query(sql,params=[]){
     calls.push({sql,params,tx:true});
     if(sql.includes('FOR UPDATE'))return {rows:[locked || row]};
+    if(sql.startsWith('SELECT titulo FROM anuncio_titulos'))return {rows:titulos.map(titulo=>({titulo}))};
     if(sql.startsWith('SELECT * FROM anuncios WHERE sku'))return {rows:[row,{...row,id:124,canal:'SHOPEE — ABX',status:'OK'}]};
     if(sql.includes('FROM historico h JOIN anuncios'))return {rows:[{id:1,anuncio_id:123}]};
     if(failAudit&&params[3]==='PREÇOS REGISTRADOS')throw new Error('Simulação de falha de auditoria');
@@ -29,7 +32,7 @@ function mockRoute(path, row=a, {logged=true,failAudit=false,locked}={}) {
   const q={connect:async()=>c,query:async(sql,params=[])=>{calls.push({sql,params,tx:false});return {rows:[row]};}};
   const route=load(path,{
     'next/server':{NextResponse:response}, '@/lib/auth':{currentUser:async()=>logged?user:null,canManage:()=>true},
-    '@/lib/db':{db:()=>q}, '@/lib/search-details':helpers, '@/lib/brasil':brasil
+    '@/lib/db':{db:()=>q}, '@/lib/search-details':helpers, '@/lib/brasil':brasil,'@/lib/produtividade-anuncios':produtividade,'@/lib/produtividade-anuncios-db':produtividadeDb
   });
   return {route,calls};
 }
@@ -100,4 +103,42 @@ test('renderização dos resultados mostra preços específicos e dados completo
   assert.match(html,/FINALIZADO/);assert.match(html,/Descrição exclusiva ML/);
   assert.match(html,/Descrição exclusiva Shopee/);assert.match(html,/Ficha ML/);
   assert.match(html,/Preço registrado de teste/);assert.match(html,/https:\/\/example\.com\/123/);
+});
+test('CRIAR ANÚNCIO contabiliza 7 e 10 títulos válidos por trabalho, sem multiplicar filhos',async()=>{
+  for(const n of [7,10,1]){
+    const titulos=Array.from({length:n},(_,i)=>'Título '+(i+1));
+    const {route,calls}=mockRoute('app/api/trabalhos/route.ts',{...a,etapa:'CRIAR ANÚNCIO',codigo_pai:true,quantidade_filhos:5},{titulos});
+    const r=await route.POST(post({action:'finalize',id:123,link_anuncio:'https://example.com/123',anuncios_contabilizados:999}));
+    assert.equal(r.status,200);
+    const evento=calls.find(x=>x.params[3]==='ETAPA CONCLUÍDA');
+    assert.equal(evento.params[4],user.nome);
+    assert.equal(evento.params[5],5); // regra de códigos de filhos continua igual
+    assert.equal(evento.params[7],n); // valor obtido dos títulos salvos, não do navegador
+    assert.ok(calls.some(x=>x.sql.startsWith('SELECT titulo FROM anuncio_titulos')&&x.tx&&x.params[0]===123));
+  }
+});
+test('outras etapas não contabilizam anúncios, mantendo os códigos originais',async()=>{
+  const {route,calls}=mockRoute('app/api/trabalhos/route.ts',{...a,etapa:'FOTO',codigo_pai:true,quantidade_filhos:4},{titulos:['A','B']});
+  const r=await route.POST(post({action:'finalize',id:123}));
+  assert.equal(r.status,200);
+  const evento=calls.find(x=>x.params[3]==='ETAPA CONCLUÍDA');
+  assert.equal(evento.params[5],4);
+  assert.equal(evento.params[7],null);
+  assert.ok(!calls.some(x=>x.sql.startsWith('SELECT titulo FROM anuncio_titulos')));
+});
+test('reenvio concorrente não contabiliza novamente a conclusão de criação',async()=>{
+  const row={...a,etapa:'CRIAR ANÚNCIO'};
+  const {route,calls}=mockRoute('app/api/trabalhos/route.ts',row,{locked:{...row,etapa:'PROMOÇÃO'},titulos:['A','B']});
+  const r=await route.POST(post({action:'finalize',id:123,link_anuncio:'https://example.com/123'}));
+  assert.equal(r.status,400);
+  assert.ok(calls.some(x=>x.sql==='ROLLBACK'));
+  assert.ok(!calls.some(x=>x.params[3]==='ETAPA CONCLUÍDA'));
+});
+test('títulos vazios não contam, título principal legado vale 1, sem título vale 0',()=>{
+  assert.equal(produtividade.contarTitulos(['A','B',' ','',null],'Principal'),2);
+  assert.equal(produtividade.contarTitulos([],'Principal'),1);
+  assert.equal(produtividade.contarTitulos([' ',''],null),0);
+  assert.equal(produtividade.totalAnunciosExibido(0,5),'—');
+  assert.equal(produtividade.totalAnunciosExibido(17,5),'17');
+  assert.match(produtividade.notaSemContagem(5),/5 trabalhos anteriores/);
 });
